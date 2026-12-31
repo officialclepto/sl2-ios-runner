@@ -1,0 +1,76 @@
+# Mac step for a private iPhone test build. This repo holds no game files.
+# The Windows PC uploads the zipped Xcode project to a DRAFT release here (drafts are visible only to the owner),
+# then starts this workflow with that draft's tag. A GitHub Mac builds an unsigned .ipa and adds it to the same
+# draft. Nothing is published and nothing goes to Apple.
+name: Make the iPhone .ipa
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag of the draft release that holds the Xcode project zip"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ipa
+  cancel-in-progress: false
+
+jobs:
+  ipa:
+    name: Mac makes the .ipa
+    if: github.repository_owner == 'officialclepto'
+    runs-on: macos-15-intel
+    timeout-minutes: 75
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Get the Xcode project zip from the draft
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Bad tag"; exit 1; }
+          ID=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.draft == true and .tag_name == \"$TAG\") | .id" | head -n 1)
+          [[ "$ID" =~ ^[0-9]+$ ]] || { echo "No draft release with tag $TAG"; exit 1; }
+          ZIP=$(gh api "repos/$GITHUB_REPOSITORY/releases/$ID/assets" --jq '[.[] | select(.name | endswith(".zip")) | select(.state == "uploaded")][0].id')
+          [[ "$ZIP" =~ ^[0-9]+$ ]] || { echo "The draft has no finished .zip upload"; exit 1; }
+          echo "RID=$ID" >> "$GITHUB_ENV"
+          curl --fail --silent --show-error --location --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/octet-stream' \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$ZIP" -o "$RUNNER_TEMP/project.zip"
+          ls -lh "$RUNNER_TEMP/project.zip"
+          ditto -x -k "$RUNNER_TEMP/project.zip" "$RUNNER_TEMP/project"
+          rm "$RUNNER_TEMP/project.zip"
+          proj=$(find "$RUNNER_TEMP/project" -name Unity-iPhone.xcodeproj -maxdepth 3 | head -n 1)
+          [ -n "$proj" ] || { echo "Unity-iPhone.xcodeproj isn't in the zip"; exit 1; }
+          echo "XDIR=$(dirname "$proj")" >> "$GITHUB_ENV"
+
+      - name: Fix files made on Windows
+        run: |
+          cd "$XDIR"
+          find . -type f \( -name '*.sh' -o -name '*.command' \) -exec sed -i '' 's/\r$//' {} + -exec chmod +x {} +
+          find . -type f \( -name 'MapFileParser*' -o -path '*/IL2CPP/build/*' -o -path '*/il2cpp/build/*' \) -exec chmod +x {} + 2>/dev/null || true
+
+      - name: Build (unsigned)
+        run: |
+          cd "$XDIR"
+          xcodebuild -version
+          set -o pipefail
+          xcodebuild -project Unity-iPhone.xcodeproj -scheme Unity-iPhone -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build -quiet 2>&1 | tail -n 40
+
+      - name: Package the .ipa into the same draft
+        run: |
+          set -euo pipefail
+          app=$(find "$RUNNER_TEMP/dd/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' | head -n 1)
+          test -n "$app"
+          mkdir -p "$RUNNER_TEMP/out/Payload"
+          cp -R "$app" "$RUNNER_TEMP/out/Payload/"
+          (cd "$RUNNER_TEMP/out" && zip -qry StreetLegends2-test.ipa Payload)
+          ls -lh "$RUNNER_TEMP/out/StreetLegends2-test.ipa"
+          curl --fail --silent --show-error -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+            --data-binary @"$RUNNER_TEMP/out/StreetLegends2-test.ipa" \
+            "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RID/assets?name=StreetLegends2-test.ipa" > /dev/null
+          echo "IPA added to the draft"
